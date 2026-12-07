@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lat-long viewer</title>
+<meta name="claude:search" content="A full-screen viewer for equirectangular (lat-long) 360° stills and video. Open JPGs or an MP4/MOV, drag to look around and pinch to zoom; a readout compares source and screen pixels per degree. Dark, minimal chrome over the image, like a panorama player or a review tool.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: quiet pro review tool; the plate is everything, chrome stays out of the way
+   IDEA: a projection booth: dark room, the image fills the wall, controls tucked at the edges
+   PICTURE: the panorama itself, full-bleed; a lat-long test grid on load
+   COLOUR and TYPE: near-black glass chrome, white text, one soft blue accent; Inter
+   LAYOUT: canvas fills the viewport; readout top, control bar bottom, tap image to hide chrome */
+:root{color-scheme:dark;--ink:#f4f6f8;--dim:#aab3bd;--acc:#8ab8ff;--glass:rgba(255,255,255,.13)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;background:#0b0c0e;color:var(--ink);overflow:hidden;font:15px/1.4 Inter,system-ui,-apple-system,sans-serif;-webkit-user-select:none;user-select:none}
+#cv{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#cv:active{cursor:grabbing}
+.chrome{transition:opacity .2s}
+body.hide .chrome{opacity:0;pointer-events:none}
+#top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 12px) max(16px,env(safe-area-inset-right)) 28px max(16px,env(safe-area-inset-left));background:linear-gradient(rgba(0,0,0,.6),rgba(0,0,0,0));pointer-events:none}
+#name{font-weight:600;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#read{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;margin-top:2px}
+#read b{color:var(--acc);font-weight:500}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:28px max(16px,env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 14px) max(16px,env(safe-area-inset-left));background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.7));display:flex;flex-direction:column;gap:10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,.btn{font:500 15px Inter,system-ui,sans-serif;color:var(--ink);background:var(--glass);border:0;border-radius:22px;min-height:44px;min-width:44px;padding:0 16px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+button:focus-visible,.btn:focus-within,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button:disabled{opacity:.35;cursor:default}
+.primary{background:#fff;color:#0b0c0e}
+#gyro[aria-pressed=true]{background:var(--acc);color:#0b0c0e}
+#file{position:absolute;width:1px;height:1px;opacity:0}
+#count{color:var(--dim);font-variant-numeric:tabular-nums;padding:0 4px}
+.sp{flex:1}
+#vrow{display:none}
+body.video #vrow{display:flex}
+#scrub{flex:1;min-width:120px;accent-color:var(--acc);height:44px}
+#time{font-variant-numeric:tabular-nums;color:var(--dim);font-size:13px;white-space:nowrap}
+#hint{color:var(--dim);font-size:13px;max-width:62ch}
+#msg{position:fixed;left:50%;top:45%;transform:translate(-50%,-50%);background:rgba(0,0,0,.75);padding:12px 18px;border-radius:12px;font-size:14px;max-width:min(90vw,440px);text-align:center;display:none;pointer-events:none}
+#msg.on{display:block}
+@media (prefers-reduced-motion:reduce){.chrome{transition:none}}
+</style>
+</head>
+<body>
+<canvas id="cv" aria-label="Panorama view. Drag to look around, pinch or scroll to zoom."></canvas>
+
+<div id="top" class="chrome">
+  <div id="name">Test grid</div>
+  <div id="read"></div>
+</div>
+
+<div id="bar" class="chrome">
+  <div class="row" id="vrow">
+    <button id="play" aria-label="Play or pause">Pause</button>
+    <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Scrub">
+    <span id="time">0:00 / 0:00</span>
+  </div>
+  <div class="row">
+    <label class="btn primary" for="file">Open files<input id="file" type="file" multiple accept="image/*,video/*,.jpg,.jpeg,.png,.mp4,.mov,.m4v"></label>
+    <button id="prev" aria-label="Previous" disabled>‹</button>
+    <span id="count"></span>
+    <button id="next" aria-label="Next" disabled>›</button>
+    <span class="sp"></span>
+    <button id="gyro" aria-pressed="false">Motion</button>
+    <button id="reset">Reset view</button>
+  </div>
+  <div id="hint">Drag to look (or tap Motion and move the phone), pinch or scroll to zoom, tap the image to hide controls. On iPhone, choose files through <b>Browse</b> (Files) rather than Photos: the Photos picker can re-compress video.</div>
+</div>
+
+<div id="msg" role="status"></div>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const cv=$('cv'),msgEl=$('msg'),readEl=$('read'),nameEl=$('name');
+const PI=Math.PI;
+let msgT;
+function msg(t,ms=2600){msgEl.textContent=t;msgEl.classList.add('on');clearTimeout(msgT);if(ms)msgT=setTimeout(()=>msgEl.classList.remove('on'),ms)}
+
+const gl=cv.getContext('webgl2',{antialias:false,alpha:false,premultipliedAlpha:false});
+if(!gl){msg('This browser has no WebGL2, which the viewer needs.',0);throw new Error('no webgl2')}
+const maxTex=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+const anisoExt=gl.getExtension('EXT_texture_filter_anisotropic');
+const maxAniso=anisoExt?gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
+
+const VS=`#version 300 es
+out vec2 p;
+void main(){vec2 v=vec2((gl_VertexID<<1)&2,gl_VertexID&2);p=v*2.0-1.0;gl_Position=vec4(p,0.0,1.0);}`;
+// Per-pixel ray -> lat-long lookup. No sphere mesh: exact projection, no pole pinch.
+// Gradients are unwrapped across the u=0/1 seam so the mip choice stays correct there.
+const FS=`#version 300 es
+precision highp float;
+in vec2 p;out vec4 o;
+uniform sampler2D T;uniform mat3 R;uniform vec2 H;uniform float L;
+const float PI=3.14159265358979;
+vec3 enc(vec3 c){return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(0.0031308,c));}
+void main(){
+  vec3 d=normalize(R*vec3(p*H,-1.0));
+  vec2 uv=vec2(atan(d.x,-d.z)/(2.0*PI)+0.5,0.5-asin(clamp(d.y,-1.0,1.0))/PI);
+  vec2 gx=dFdx(uv),gy=dFdy(uv);
+  gx.x-=floor(gx.x+0.5);gy.x-=floor(gy.x+0.5);
+  vec3 c=textureGrad(T,uv,gx,gy).rgb;
+  o=vec4(L>0.5?enc(c):c,1.0);
+}`;
+function sh(t,s){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(x));return x}
+const prog=gl.createProgram();
+gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(prog);gl.useProgram(prog);
+const uR=gl.getUniformLocation(prog,'R'),uH=gl.getUniformLocation(prog,'H'),uL=gl.getUniformLocation(prog,'L');
+gl.bindVertexArray(gl.createVertexArray());
+
+// ---- view state ----
+let yaw=0,pitch=0,tanH=Math.tan(50*PI/180); // tanH: tan of half-FOV on the long screen axis
+const TMIN=Math.tan(5*PI/180),TMAX=Math.tan(65*PI/180);
+let dirty=true,vx=0,vy=0;
+let tex=null,texW=0,texH=0,linearTex=true;
+
+function setTex(src,w,h,mips){
+  if(tex)gl.deleteTexture(tex);
+  tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+  // sRGB storage: filtering and mip averaging happen in linear light, then re-encoded in the shader
+  linearTex=true;
+  gl.getError();
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.SRGB8_ALPHA8,gl.RGBA,gl.UNSIGNED_BYTE,src);
+  if(gl.getError()){linearTex=false;gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,src)}
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,mips?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR);
+  if(anisoExt)gl.texParameterf(gl.TEXTURE_2D,anisoExt.TEXTURE_MAX_ANISOTROPY_EXT,Math.min(16,maxAniso));
+  if(mips)gl.generateMipmap(gl.TEXTURE_2D);
+  texW=w;texH=h;dirty=true;
+}
+
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,3); // render at full device resolution
+  const w=Math.round(cv.clientWidth*dpr),h=Math.round(cv.clientHeight*dpr);
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;return true}
+  return false;
+}
+
+function draw(){
+  const W=cv.width,Hh=cv.height,lg=Math.max(W,Hh);
+  gl.viewport(0,0,W,Hh);
+  if(gyroOn&&devQ){gl.uniformMatrix3fv(uR,false,qMat(viewQ()))}
+  else{const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+  gl.uniformMatrix3fv(uR,false,[cy,0,-sy, sy*sp,cp,cy*sp, sy*cp,-sp,cy*cp]);}
+  gl.uniform2f(uH,tanH*W/lg,tanH*Hh/lg);
+  gl.uniform1f(uL,linearTex?1:0);
+  if(tex)gl.drawArrays(gl.TRIANGLES,0,3);
+  readout(lg);
+}
+
+function readout(lg){
+  if(!texW){readEl.textContent='';return}
+  const src=texW/360, scr=(lg/2)/tanH*PI/180, r=scr/src;
+  const fov=Math.round(2*Math.atan(tanH)*180/PI);
+  const state=r>1.05?`magnified ×${r.toFixed(2)}`:r<0.95?`downsampled ×${(1/r).toFixed(2)}`:'≈ 1:1';
+  readEl.innerHTML='';
+  readEl.append(`${texW}×${texH} · ${fov}° · source ${src.toFixed(1)} px/° · screen ${scr.toFixed(1)} px/° · `);
+  const b=document.createElement('b');b.textContent=state;readEl.append(b);
+}
+
+// ---- interaction ----
+const ptrs=new Map();let pinch0=null,tap=null,lastMove=0;
+function degPerCssPx(){return 2*tanH/Math.max(cv.clientWidth,cv.clientHeight)} // radians per px at centre
+function clampPitch(){pitch=Math.max(-PI/2,Math.min(PI/2,pitch))}
+cv.addEventListener('pointerdown',e=>{
+  cv.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY});vx=vy=0;
+  if(ptrs.size===1)tap={x:e.clientX,y:e.clientY,t:performance.now()};
+  if(ptrs.size===2){const [a,b]=[...ptrs.values()];pinch0={d:Math.hypot(a.x-b.x,a.y-b.y),t:tanH};tap=null}
+});
+cv.addEventListener('pointermove',e=>{
+  const p=ptrs.get(e.pointerId);if(!p)return;
+  const dx=e.clientX-p.x,dy=e.clientY-p.y;p.x=e.clientX;p.y=e.clientY;
+  if(ptrs.size===1){
+    const k=degPerCssPx();
+    if(gyroOn)gyroOff+=dx*k;else{yaw+=dx*k;pitch+=dy*k;clampPitch();}
+    vx=dx*k;vy=dy*k;lastMove=performance.now();dirty=true;
+  }else if(ptrs.size===2&&pinch0){
+    const [a,b]=[...ptrs.values()];const d=Math.hypot(a.x-b.x,a.y-b.y);
+    if(d>0){tanH=Math.max(TMIN,Math.min(TMAX,pinch0.t*pinch0.d/d));dirty=true}
+  }
+});
+function up(e){
+  if(!ptrs.has(e.pointerId))return;
+  ptrs.delete(e.pointerId);
+  if(ptrs.size<2)pinch0=null;
+  if(tap&&ptrs.size===0){
+    const moved=Math.hypot(e.clientX-tap.x,e.clientY-tap.y);
+    if(moved<6&&performance.now()-tap.t<300)document.body.classList.toggle('hide');
+    tap=null;
+  }
+  if(performance.now()-lastMove>60)vx=vy=0;
+}
+cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
+cv.addEventListener('wheel',e=>{e.preventDefault();tanH=Math.max(TMIN,Math.min(TMAX,tanH*Math.exp(e.deltaY*0.0015)));dirty=true},{passive:false});
+addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT'&&e.target.type==='range')return;
+  const s=0.05;
+  if(e.key==='ArrowLeft')yaw+=s;else if(e.key==='ArrowRight')yaw-=s;
+  else if(e.key==='ArrowUp')pitch+=s;else if(e.key==='ArrowDown')pitch-=s;
+  else if(e.key==='+'||e.key==='=')tanH=Math.max(TMIN,tanH/1.1);
+  else if(e.key==='-')tanH=Math.min(TMAX,tanH*1.1);
+  else if(e.key===']')step(1);else if(e.key==='[')step(-1);
+  else if(e.key===' '&&isVideo){e.preventDefault();togglePlay();return}
+  else return;
+  clampPitch();dirty=true;
+});
+$('reset').onclick=()=>{if(gyroOn&&devQ)gyroOff=-headingOf(devQ);yaw=0;pitch=0;tanH=Math.tan(50*PI/180);vx=vy=0;dirty=true};
+
+// ---- motion (IMU) ----
+// Device orientation -> camera quaternion (camera looks down -Z, Y up), the standard
+// W3C alpha/beta/gamma chain, corrected for screen rotation. Drag adds a yaw offset.
+let gyroOn=false,devQ=null,gyroOff=0,gyroWait=null;
+const qMul=(a,b)=>[a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+const qAxis=(ax,ang)=>{const s=Math.sin(ang/2);return [ax[0]*s,ax[1]*s,ax[2]*s,Math.cos(ang/2)]};
+function qMat(q){const [x,y,z,w]=q;return [1-2*(y*y+z*z),2*(x*y+w*z),2*(x*z-w*y), 2*(x*y-w*z),1-2*(x*x+z*z),2*(y*z+w*x), 2*(x*z+w*y),2*(y*z-w*x),1-2*(x*x+y*y)]}
+function fwd(q){const m=qMat(q);return [-m[6],-m[7],-m[8]]}
+function headingOf(q){const f=fwd(q);return Math.atan2(-f[0],-f[2])}
+function viewQ(){return qMul(qAxis([0,1,0],gyroOff),devQ)}
+function onOrient(e){
+  if(e.alpha==null)return;
+  const d=PI/180,a=e.alpha*d,b=e.beta*d,g=-e.gamma*d;
+  const c1=Math.cos(b/2),c2=Math.cos(a/2),c3=Math.cos(g/2),s1=Math.sin(b/2),s2=Math.sin(a/2),s3=Math.sin(g/2);
+  let q=[s1*c2*c3+c1*s2*s3,c1*s2*c3-s1*c2*s3,c1*c2*s3-s1*s2*c3,c1*c2*c3+s1*s2*s3]; // Euler YXZ
+  q=qMul(q,[-Math.SQRT1_2,0,0,Math.SQRT1_2]);                                    // phone flat -> upright
+  const so=((screen.orientation&&screen.orientation.angle)??window.orientation??0)*d;
+  q=qMul(q,qAxis([0,0,1],-so));
+  if(!devQ){gyroOff=yaw-headingOf(q);clearTimeout(gyroWait)} // keep the current heading when motion starts
+  devQ=q;dirty=true;
+}
+function setGyro(on){
+  gyroOn=on;$('gyro').setAttribute('aria-pressed',on);
+  if(on){devQ=null;addEventListener('deviceorientation',onOrient);
+    gyroWait=setTimeout(()=>{if(!devQ){setGyro(false);msg('No motion data. Inside the Claude viewer the sensors are blocked; open the hosted copy of this page in Safari.',5000)}},1500);
+  }else{
+    removeEventListener('deviceorientation',onOrient);clearTimeout(gyroWait);
+    if(devQ){const f=fwd(viewQ());yaw=Math.atan2(-f[0],-f[2]);pitch=Math.asin(Math.max(-1,Math.min(1,f[1])))}
+    devQ=null;
+  }
+  dirty=true;
+}
+$('gyro').onclick=async()=>{
+  if(gyroOn)return setGyro(false);
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function'){
+      const r=await DeviceOrientationEvent.requestPermission();
+      if(r!=='granted'){msg('Motion access was declined. Allow it in Safari settings for this site.',5000);return}
+    }
+    setGyro(true);
+  }catch(_){msg('Motion sensors are blocked here. Open the hosted copy of this page in Safari.',5000)}
+};
+
+// ---- files ----
+let files=[],idx=0,isVideo=false,url=null,vNew=false;
+const video=document.createElement('video');
+video.muted=true;video.loop=true;video.playsInline=true;video.setAttribute('playsinline','');video.preload='auto';
+const isVid=f=>f.type.startsWith('video/')||/\.(mp4|mov|m4v|webm)$/i.test(f.name);
+
+$('file').addEventListener('change',e=>{const fs=[...e.target.files];if(fs.length)openList(fs);e.target.value=''});
+addEventListener('dragover',e=>e.preventDefault());
+addEventListener('drop',e=>{e.preventDefault();const fs=[...e.dataTransfer.files].filter(f=>f.type.startsWith('image/')||isVid(f));if(fs.length)openList(fs)});
+function openList(fs){files=fs;$('hint').style.display='none';load(0)}
+function step(d){if(files.length>1)load((idx+d+files.length)%files.length)}
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+
+function nav(){
+  const n=files.length;$('count').textContent=n?`${idx+1} / ${n}`:'';
+  $('prev').disabled=$('next').disabled=n<2;
+}
+function stopVideo(){
+  video.pause();video.removeAttribute('src');video.load();
+  isVideo=false;document.body.classList.remove('video');
+}
+async function load(i){
+  idx=i;const f=files[i];nameEl.textContent=f.name;nav();
+  stopVideo();if(url){URL.revokeObjectURL(url);url=null}
+  url=URL.createObjectURL(f);
+  if(isVid(f))return loadVideo(url);
+  msg('Decoding…',0);
+  const img=new Image();img.src=url;
+  try{await img.decode()}catch(_){msg('Could not decode this image.');return}
+  if(files[idx]!==f)return;
+  let src=img,w=img.naturalWidth,h=img.naturalHeight;
+  if(w>maxTex||h>maxTex){
+    const s=Math.min(maxTex/w,maxTex/h),c=document.createElement('canvas');
+    c.width=Math.floor(w*s);c.height=Math.floor(h*s);c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    msg(`${w}×${h} exceeds this GPU's ${maxTex}px limit; showing ${c.width}×${c.height}.`,4000);
+    src=c;w=c.width;h=c.height;
+  }else msgEl.classList.remove('on');
+  setTex(src,w,h,true);
+  if(Math.abs(w/h-2)>0.02)msg(`Not 2:1 (${w}×${h}); shown stretched as lat-long.`,4000);
+}
+function loadVideo(u){
+  isVideo=true;document.body.classList.add('video');msg('Loading clip…',0);
+  video.src=u;video.load();
+  video.onloadeddata=()=>{
+    const w=video.videoWidth,h=video.videoHeight;
+    if(w>maxTex){msg(`Clip is ${w}px wide; this GPU allows ${maxTex}px.`,0);return}
+    setTex(video,w,h,false);msgEl.classList.remove('on');
+    video.play().then(()=>{$('play').textContent='Pause'}).catch(()=>{$('play').textContent='Play'});
+  };
+  video.onerror=()=>msg('This browser could not decode the clip. HEVC plays in Safari on recent iPhones; other browsers may need H.264.',0);
+}
+if('requestVideoFrameCallback' in HTMLVideoElement.prototype){
+  const cb=()=>{vNew=true;video.requestVideoFrameCallback(cb)};video.requestVideoFrameCallback(cb);
+}
+video.addEventListener('seeked',()=>{vNew=true});
+function togglePlay(){if(video.paused){video.play().catch(()=>{});$('play').textContent='Pause'}else{video.pause();$('play').textContent='Play'}}
+$('play').onclick=togglePlay;
+let scrubbing=false;const scrub=$('scrub');
+scrub.addEventListener('pointerdown',()=>scrubbing=true);
+scrub.addEventListener('pointerup',()=>scrubbing=false);
+scrub.addEventListener('input',()=>{if(video.duration)video.currentTime=scrub.value/1000*video.duration});
+const fmt=s=>{s=Math.max(0,s||0);return `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`};
+video.addEventListener('timeupdate',()=>{
+  if(!scrubbing&&video.duration)scrub.value=Math.round(video.currentTime/video.duration*1000);
+  $('time').textContent=`${fmt(video.currentTime)} / ${fmt(video.duration)}`;
+});
+
+// ---- test grid (opens on load) ----
+function testGrid(){
+  const W=4096,H=2048,c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d');
+  const g=x.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#14304f');g.addColorStop(.5,'#7d9cba');g.addColorStop(.5,'#4a3d30');g.addColorStop(1,'#120e0b');
+  x.fillStyle=g;x.fillRect(0,0,W,H);
+  const X=l=>(l+180)/360*W,Y=l=>(90-l)/180*H;
+  for(let lon=-180;lon<=180;lon+=10){
+    x.strokeStyle=lon%90===0?'rgba(255,255,255,.9)':lon%30===0?'rgba(255,255,255,.6)':'rgba(255,255,255,.28)';
+    x.lineWidth=lon%90===0?4:lon%30===0?2.5:1.2;x.beginPath();x.moveTo(X(lon),0);x.lineTo(X(lon),H);x.stroke();
+  }
+  for(let lat=-80;lat<=80;lat+=10){
+    x.strokeStyle=lat===0?'#8ab8ff':lat%30===0?'rgba(255,255,255,.6)':'rgba(255,255,255,.28)';
+    x.lineWidth=lat===0?5:lat%30===0?2.5:1.2;x.beginPath();x.moveTo(0,Y(lat));x.lineTo(W,Y(lat));x.stroke();
+  }
+  x.fillStyle='rgba(255,255,255,.85)';x.font='500 26px Inter,system-ui,sans-serif';
+  for(let lon=-150;lon<=180;lon+=30)for(let lat=-60;lat<=60;lat+=30)x.fillText(`${lon}°, ${lat}°`,X(lon)+8,Y(lat)-10);
+  x.font='600 72px Inter,system-ui,sans-serif';x.textAlign='center';
+  [['Front',0],['Right',90],['Back',-180],['Back',180],['Left',-90]].forEach(([t,l])=>x.fillText(t,X(l)+(l===-180?110:l===180?-110:0),Y(14)));
+  return c;
+}
+setTex(testGrid(),4096,2048,true);
+
+// ---- loop ----
+function frame(){
+  requestAnimationFrame(frame);
+  if(!ptrs.size&&(Math.abs(vx)>1e-4||Math.abs(vy)>1e-4)){if(gyroOn)gyroOff+=vx;else{yaw+=vx;pitch+=vy;clampPitch();}vx*=0.92;vy*=0.92;dirty=true}
+  if(isVideo&&tex&&video.readyState>=2&&(vNew||!('requestVideoFrameCallback' in video)&&!video.paused)){
+    gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,video);
+    vNew=false;dirty=true;
+  }
+  if(resize())dirty=true;
+  if(dirty){draw();dirty=false}
+}
+frame();
+}
+</script>
+</body>
+</html>
