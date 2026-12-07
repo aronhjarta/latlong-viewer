@@ -352,6 +352,9 @@ function testGrid(){
   return c;
 }
 setTex(testGrid(),4096,2048,true);
+const standalone=navigator.standalone===true||matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: fullscreen)').matches;
+if(!standalone)$('hint').insertAdjacentHTML('beforeend',' <br><b>Running in a Safari tab.</b> For full screen: Share → Add to Home Screen (with Open as Web App on), then launch from the icon.');
+nameEl.dataset.mode=standalone?'app':'tab';
 
 // ---- loop ----
 function frame(){
