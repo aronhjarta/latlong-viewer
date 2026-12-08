@@ -31,6 +31,17 @@ body.hide .chrome{opacity:0;pointer-events:none}
 #name{font-weight:600;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #read{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;margin-top:2px}
 #read b{color:var(--acc);font-weight:500}
+#hud{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+#lens{font-size:26px;font-weight:600;letter-spacing:-.01em;white-space:nowrap}
+#lens small{font-size:13px;font-weight:500;color:var(--dim);margin-left:6px}
+#angles{font-size:17px;font-weight:500;white-space:nowrap}
+#angles span{display:inline-block;min-width:6.2em}
+#frame{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);border:1px solid rgba(255,255,255,.8);box-shadow:0 0 0 200vmax rgba(0,0,0,.38);pointer-events:none}
+#frame::before,#frame::after{content:"";position:absolute;left:50%;top:50%;background:rgba(255,255,255,.8);transform:translate(-50%,-50%)}
+#frame::before{width:18px;height:1px}#frame::after{width:1px;height:18px}
+body.noframe #frame{display:none}
+.grp{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+#lensVal{min-width:4.6em;text-align:center;font-variant-numeric:tabular-nums;color:var(--dim)}
 #bar{position:fixed;left:0;right:0;bottom:0;padding:28px max(16px,env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 14px) max(16px,env(safe-area-inset-left));background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.7));display:flex;flex-direction:column;gap:10px}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 button,.btn{font:500 15px Inter,system-ui,sans-serif;color:var(--ink);background:var(--glass);border:0;border-radius:22px;min-height:44px;min-width:44px;padding:0 16px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
@@ -54,8 +65,10 @@ body.video #vrow{display:flex}
 <body>
 <canvas id="cv" aria-label="Panorama view. Drag to look around, pinch or scroll to zoom."></canvas>
 
+<div id="frame" aria-hidden="true"></div>
 <div id="top" class="chrome">
   <div id="name">Test grid</div>
+  <div id="hud"><div id="lens"></div><div id="angles"></div></div>
   <div id="read"></div>
 </div>
 
@@ -72,6 +85,8 @@ body.video #vrow{display:flex}
     <button id="next" aria-label="Next" disabled>›</button>
     <span class="sp"></span>
     <button id="gyro" aria-pressed="false">Motion</button>
+    <span class="grp"><button id="lensDn" aria-label="Wider prime">‹</button><span id="lensVal">Prime</span><button id="lensUp" aria-label="Longer prime">›</button></span>
+    <button id="frameBtn" aria-pressed="true">Frame</button>
     <button id="reset">Reset view</button>
   </div>
   <div id="hint">Drag to look (or tap Motion and move the phone), pinch or scroll to zoom, tap the image to hide controls. On iPhone, choose files through <b>Browse</b> (Files) rather than Photos: the Photos picker can re-compress video.</div>
@@ -120,7 +135,7 @@ gl.bindVertexArray(gl.createVertexArray());
 
 // ---- view state ----
 let yaw=0,pitch=0,tanH=Math.tan(50*PI/180); // tanH: tan of half-FOV on the long screen axis
-const TMIN=Math.tan(5*PI/180),TMAX=Math.tan(65*PI/180);
+const TMIN=Math.tan(5*PI/180),TMAX=Math.tan(78*PI/180);
 let dirty=true,vx=0,vy=0;
 let tex=null,texW=0,texH=0,linearTex=true;
 
@@ -153,14 +168,44 @@ function resize(){
 function draw(){
   const W=cv.width,Hh=cv.height,lg=Math.max(W,Hh);
   gl.viewport(0,0,W,Hh);
-  if(gyroOn&&devQ){gl.uniformMatrix3fv(uR,false,qMat(viewQ()))}
+  let m;
+  if(gyroOn&&devQ)m=qMat(viewQ());
   else{const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
-  gl.uniformMatrix3fv(uR,false,[cy,0,-sy, sy*sp,cp,cy*sp, sy*cp,-sp,cy*cp]);}
+  m=[cy,0,-sy, sy*sp,cp,cy*sp, sy*cp,-sp,cy*cp];}
+  gl.uniformMatrix3fv(uR,false,m);
   gl.uniform2f(uH,tanH*W/lg,tanH*Hh/lg);
   gl.uniform1f(uL,linearTex?1:0);
   if(tex)gl.drawArrays(gl.TRIANGLES,0,3);
   readout(lg);
+  hud(m,W,Hh,lg);
 }
+
+// ---- ALEXA 35 open gate lens equivalent + camera angles ----
+// Sensor 27.99 x 19.22 mm (4.6K 3:2 open gate). The view is a true rectilinear perspective,
+// so focal = sensor width / (2 tan(hFOV/2)), hFOV measured across the open-gate frame on screen.
+const SW=27.99,SH=19.22,SA=SW/SH;
+const PRIMES=[12,14,16,18,21,25,27,29,32,35,40,50,65,75,85,100,135,150];
+let frameKey='';
+function frameW(W,Hh){return Math.min(W,Hh*SA)} // largest open-gate frame that fits, device px
+function focal(W,Hh,lg){return SW/(2*tanH*frameW(W,Hh)/lg)}
+function setFocal(f){const W=cv.width,Hh=cv.height,lg=Math.max(W,Hh);tanH=Math.max(TMIN,Math.min(TMAX,SW/(2*f)*lg/frameW(W,Hh)));dirty=true}
+const sg=(v,d=1)=>(v>=0?'+':'−')+Math.abs(v).toFixed(d)+'°';
+function hud(m,W,Hh,lg){
+  const dpr=W/cv.clientWidth||1,fw=frameW(W,Hh)/dpr,k=fw.toFixed(1);
+  if(k!==frameKey){frameKey=k;const fr=$('frame');fr.style.width=fw+'px';fr.style.height=fw/SA+'px'}
+  const f=focal(W,Hh,lg);
+  $('lens').innerHTML='';$('lens').append(`${f<20?f.toFixed(1):Math.round(f)} mm`);
+  const sm=document.createElement('small');sm.textContent='ALEXA 35 open gate';$('lens').append(sm);
+  const R2D=180/PI,fx=-m[6],fy=-m[7],fz=-m[8];
+  const tilt=Math.asin(Math.max(-1,Math.min(1,fy)))*R2D;
+  const pan=Math.atan2(fx,-fz)*R2D;
+  const roll=Math.atan2(m[1],m[4])*R2D;
+  const a=$('angles');a.innerHTML='';
+  for(const [l,v] of [['tilt',tilt],['pan',pan],['roll',roll]]){const s=document.createElement('span');s.textContent=`${l} ${sg(v)}`;a.append(s)}
+}
+$('lensUp').onclick=()=>{const f=focal(cv.width,cv.height,Math.max(cv.width,cv.height));const n=PRIMES.find(p=>p>f+0.5);if(n)setFocal(n)};
+$('lensDn').onclick=()=>{const f=focal(cv.width,cv.height,Math.max(cv.width,cv.height));const n=[...PRIMES].reverse().find(p=>p<f-0.5);if(n)setFocal(n)};
+$('frameBtn').onclick=()=>{const on=document.body.classList.toggle('noframe');$('frameBtn').setAttribute('aria-pressed',!on)};
 
 function readout(lg){
   if(!texW){readEl.textContent='';return}
