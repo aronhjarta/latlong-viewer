@@ -184,7 +184,17 @@ function draw(){
 // Sensor 27.99 x 19.22 mm (4.6K 3:2 open gate). The view is a true rectilinear perspective,
 // so focal = sensor width / (2 tan(hFOV/2)), hFOV measured across the open-gate frame on screen.
 const SW=27.99,SH=19.22,SA=SW/SH;
-const PRIMES=[12,14,16,18,21,25,27,29,32,35,40,50,65,75,85,100,135,150];
+// The kit: primes, plus a 17-80 zoom that also runs with a 1.7x extender (28.9-136 mm)
+const PRIMES=[14,18,21,24,28,40,60,85,100];
+const ZOOM=[17,80],EXT=1.7,ZEXT=[ZOOM[0]*EXT,ZOOM[1]*EXT];
+function kit(f){
+  const o=[],p=PRIMES.find(p=>Math.abs(p-f)<0.5);
+  if(p)o.push(`${p} prime`);
+  if(f>=ZOOM[0]-0.5&&f<=ZOOM[1]+0.5)o.push(`zoom ${ZOOM[0]}–${ZOOM[1]}`);
+  if(f>=ZEXT[0]-0.5&&f<=ZEXT[1]+0.5)o.push(`zoom + ${EXT}× at ${Math.round(f/EXT)}`);
+  if(o.length)return o.join(' · ');
+  return f<PRIMES[0]?'wider than the kit':f>ZEXT[1]?'longer than the kit':`no lens: ${PRIMES[0]} prime or zoom ${ZOOM[0]}`;
+}
 let frameKey='';
 function frameW(W,Hh){return Math.min(W,Hh*SA)} // largest open-gate frame that fits, device px
 function focal(W,Hh,lg){return SW/(2*tanH*frameW(W,Hh)/lg)}
@@ -194,8 +204,8 @@ function hud(m,W,Hh,lg){
   const dpr=W/cv.clientWidth||1,fw=frameW(W,Hh)/dpr,k=fw.toFixed(1);
   if(k!==frameKey){frameKey=k;const fr=$('frame');fr.style.width=fw+'px';fr.style.height=fw/SA+'px'}
   const f=focal(W,Hh,lg);
-  $('lens').innerHTML='';$('lens').append(`${f<20?f.toFixed(1):Math.round(f)} mm`);
-  const sm=document.createElement('small');sm.textContent='ALEXA 35 open gate';$('lens').append(sm);
+  $('lens').innerHTML='';$('lens').append(`${f<20&&Math.abs(f-Math.round(f))>0.05?f.toFixed(1):Math.round(f)} mm`);
+  const sm=document.createElement('small');sm.textContent='ALEXA 35 OG · '+kit(f);$('lens').append(sm);
   const R2D=180/PI,fx=-m[6],fy=-m[7],fz=-m[8];
   const tilt=Math.asin(Math.max(-1,Math.min(1,fy)))*R2D;
   const pan=Math.atan2(fx,-fz)*R2D;
